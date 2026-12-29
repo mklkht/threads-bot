@@ -9,7 +9,6 @@ from types import ModuleType
 from app.config import Settings
 from app.llm import (
     GEMINI_THINKING_OFF,
-    GEMINI_THINKING_POST,
     POST_MAX_TOKENS,
     GeminiProvider,
     _strip_outer_quotes,
@@ -95,7 +94,7 @@ async def test_gemini_enables_thinking_for_posts_and_disables_for_classify(
 
     post_config = calls[0]["config"]
     assert isinstance(post_config, dict)
-    assert post_config["thinking_config"] == GEMINI_THINKING_POST
+    assert "thinking_config" not in post_config
     assert post_config["max_output_tokens"] == POST_MAX_TOKENS
     assert post_config["max_output_tokens"] >= 2048
 

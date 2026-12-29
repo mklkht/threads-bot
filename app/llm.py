@@ -27,7 +27,6 @@ DECIDE_TOOL_NAME = "decide"
 # Headroom for hidden thinking tokens + short post output so Gemini never cuts mid-sentence.
 POST_MAX_TOKENS = 2048
 CLASSIFY_MAX_TOKENS = 400
-GEMINI_THINKING_POST = {"thinking_budget": 1024}
 GEMINI_THINKING_OFF = {"thinking_budget": 0}
 
 
@@ -117,7 +116,6 @@ class GeminiProvider(LLMProvider):
             "system_instruction": system,
             "max_output_tokens": POST_MAX_TOKENS,
             "temperature": 1.0,
-            "thinking_config": GEMINI_THINKING_POST,
         }
         if use_search:
             config["tools"] = [{"google_search": {}}]
