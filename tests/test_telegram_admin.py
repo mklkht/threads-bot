@@ -10,6 +10,7 @@ import pytest
 
 from app.config import Settings
 from app.jobs.autopost import create_draft, publish_draft
+from app.llm import SourceSpark
 from app.prompts import (
     PostMode,
     build_brainstorm_prompt,
@@ -214,11 +215,11 @@ def test_post_voice_is_sharp_and_discussion_worthy() -> None:
     assert "хештегів" in system
     assert "з одного боку" in system
     assert "новини" in system
-    plain = build_post_prompt("звичка як характер", [], mode=get_mode("uncomfortable_truth"))
-    assert "міряє на себе" in plain
-    assert "не новини" in plain
-    assert "не есе" in plain
-    assert "так, це я" in plain
+    plain = build_post_prompt("звичка як характер", [], mode=get_mode("long_take"))
+    assert "260–460 символів" in plain
+    assert "міряв це на себе" in plain
+    assert "есе" in plain
+    assert "новини" in plain
     lowered = plain.lower()
     assert "rss" not in lowered
     assert "стрічк" not in lowered
@@ -249,7 +250,7 @@ def test_rough_register_is_controlled_by_mode() -> None:
 
     sharpen = build_sharpen_prompt("чернетка", mode=clean_mode)
     assert "Без мату" in sharpen
-    assert "непопулярна думка" in sharpen
+    assert "хайпова теза" in sharpen
 
 
 @pytest.mark.asyncio
@@ -692,3 +693,41 @@ async def test_spark_fetch_without_reddit_oauth_uses_google_search_pairing_ua_an
     assert any(s in {"reddit_ukr", "Ukraine_UA"} for s in subs)
     assert any(s in {"unpopularopinion", "AskReddit"} for s in subs)
     assert llm.calls[0]["spark"] == "чому в нас соромляться просити окремий рахунок у ресторані"
+
+
+@pytest.mark.asyncio
+async def test_source_shown_in_telegram_preview_but_stripped_on_publish(
+    settings: Settings, tmp_store: Store
+) -> None:
+    await tmp_store.set_config("user_id", "u-1")
+    published_texts: list[str] = []
+
+    class RecordingThreads(StubThreads):
+        async def create_container(self, user_id: str, text: str, reply_to_id: str | None = None) -> str:
+            published_texts.append(text)
+            return await super().create_container(user_id, text, reply_to_id=reply_to_id)
+
+    class SourceStubLLM(StubLLM):
+        async def brainstorm_angle(self, **kwargs: Any) -> SourceSpark:
+            return SourceSpark(
+                text="популярний коментар з r/reddit_ukr про оренду",
+                url="https://www.reddit.com/r/reddit_ukr/comments/abc/rent",
+            )
+
+    api = FakeApi()
+    threads = RecordingThreads()
+    tuned = settings.model_copy(update={"spark_fetch": True, "dry_run": False})
+    admin = _admin(tuned, tmp_store, SourceStubLLM(text="чистий пост для тредсу"), threads, api, dry_run=False)
+    await admin.handle_update(_message("/post"))
+
+    sent = [payload for method, payload in api.calls if method == "sendMessage"][0]
+    assert "чистий пост для тредсу" in sent["text"]
+    assert "(джерело: популярний коментар з r/reddit_ukr про оренду | https://www.reddit.com/r/reddit_ukr/comments/abc/rent)" in sent["text"]
+    assert sent["disable_web_page_preview"] is True
+
+    draft = (await tmp_store.posts_by_status("draft"))[0]
+    await admin.handle_update(_callback(f"p:{draft['id']}", message_id=int(draft["tg_message_id"])))
+
+    assert published_texts == ["чистий пост для тредсу"]
+    assert "джерело" not in published_texts[0]
+    assert "reddit.com" not in published_texts[0]

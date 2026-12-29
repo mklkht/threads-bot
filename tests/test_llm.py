@@ -12,7 +12,9 @@ from app.llm import (
     GEMINI_THINKING_POST,
     POST_MAX_TOKENS,
     GeminiProvider,
+    SourceSpark,
     _parse_angles_list,
+    _parse_source_sparks,
     _strip_outer_quotes,
 )
 from bot import RedactSecretsFilter
@@ -65,6 +67,28 @@ def test_parse_angles_list() -> None:
     assert _parse_angles_list(raw, 5) == ["теза один про місто", "теза два про пам'ять"]
     numbered = "1. перша гостра думка\n2. друга гостра думка"
     assert _parse_angles_list(numbered, 5) == ["перша гостра думка", "друга гостра думка"]
+
+
+def test_parse_source_sparks_with_urls_and_grounding_fallback() -> None:
+    raw = (
+        '[{"source_text": "чому люди в 30 соромляться жити для себе", "source_url": "https://www.reddit.com/r/reddit_ukr/comments/abc/test"}, '
+        '{"source_text": "сусіди що свердлять о 8 ранку в неділю", "source_url": ""}]'
+    )
+    sparks = _parse_source_sparks(
+        raw,
+        5,
+        grounding_urls=[("Reddit", "https://www.reddit.com/r/petpeeves/comments/xyz/drill")],
+    )
+    assert sparks == [
+        SourceSpark(
+            text="чому люди в 30 соромляться жити для себе",
+            url="https://www.reddit.com/r/reddit_ukr/comments/abc/test",
+        ),
+        SourceSpark(
+            text="сусіди що свердлять о 8 ранку в неділю",
+            url="https://www.reddit.com/r/petpeeves/comments/xyz/drill",
+        ),
+    ]
 
 
 async def test_gemini_enables_thinking_for_posts_and_disables_for_classify(

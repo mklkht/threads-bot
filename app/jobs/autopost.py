@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from app import filters
 from app.config import Settings
 from app.jobs import is_paused
-from app.llm import LLMClient
+from app.llm import LLMClient, SourceSpark
 from app.prompts import PostMode, get_mode, pick_distinct_modes
 from app.sparks import DEFAULT_SUBREDDITS, fetch_rss_sparks, fetch_spark
 from app.store import Store
@@ -31,6 +31,8 @@ class DraftResult:
     text: str | None = None
     error: str | None = None
     mode_label: str | None = None
+    source_note: str | None = None
+    source_url: str | None = None
 
 
 @dataclass
@@ -76,6 +78,16 @@ def _pick_search_subreddits(settings: Settings, seen_sparks: set[str] | None, co
     return chosen
 
 
+def _normalize_spark(value: object) -> SourceSpark | None:
+    if isinstance(value, SourceSpark):
+        cleaned = " ".join(value.text.split())
+        return SourceSpark(text=cleaned, url=value.url) if cleaned else None
+    if isinstance(value, str):
+        cleaned = " ".join(value.split())
+        return SourceSpark(text=cleaned) if cleaned else None
+    return None
+
+
 async def _local_spark(
     llm: LLMClient,
     settings: Settings,
@@ -85,8 +97,8 @@ async def _local_spark(
     *,
     mode: PostMode | None = None,
     seen_sparks: set[str] | None = None,
-) -> str | None:
-    """Brainstorm a local debate angle via Reddit OAuth or Ukrainian RSS + Gemini Google Search."""
+) -> SourceSpark | None:
+    """Find a real popular Reddit post/comment via OAuth or Ukrainian RSS + Google Search."""
     if idea:
         return None
     raw = None
@@ -117,7 +129,7 @@ async def _local_spark(
 
     brainstorm = getattr(llm, "brainstorm_angle", None)
     if brainstorm is None:
-        return raw
+        return _normalize_spark(raw)
     try:
         angle = await brainstorm(
             topic=topic,
@@ -130,9 +142,8 @@ async def _local_spark(
         )
     except Exception:
         logger.info("brainstorm failed")
-        return raw
-    cleaned = " ".join(str(angle or "").split())
-    return cleaned or raw
+        return _normalize_spark(raw)
+    return _normalize_spark(angle) or _normalize_spark(raw)
 
 
 def pick_topic(topics: list[str], used_recent_first: list[str]) -> str | None:
@@ -161,15 +172,16 @@ async def _generate_and_store_one(
     liked: list[str],
     rejected: list[str],
     idea: str | None,
-    spark: str | None,
+    spark: SourceSpark | None,
     active_mode: PostMode | None,
     sharpen: bool = False,
 ) -> DraftResult:
+    spark_text = spark.text if spark is not None else None
     text = await llm.generate_post(
         chosen or "",
         recent,
         idea=idea,
-        spark=spark,
+        spark=spark_text,
         mode=active_mode,
         liked_posts=liked,
         rejected_posts=rejected,
@@ -182,7 +194,7 @@ async def _generate_and_store_one(
             recent,
             feedback=filters.explain_rejection(reason or ""),
             idea=idea,
-            spark=spark,
+            spark=spark_text,
             mode=active_mode,
             liked_posts=liked,
             rejected_posts=rejected,
@@ -209,8 +221,15 @@ async def _generate_and_store_one(
                     logger.info("draft sharpen rejected (%s), keeping first version", sharp_reason)
 
     post_id = await store.create_post(text, chosen, POST_SOURCE, "draft")
+    updates: dict[str, object] = {}
     if idea:
-        await store.update_post(post_id, idea=idea)
+        updates["idea"] = idea
+    if spark is not None and not idea:
+        updates["target_text"] = spark.text
+        if spark.url:
+            updates["target_permalink"] = spark.url
+    if updates:
+        await store.update_post(post_id, **updates)
     logger.info(
         "draft created post_id=%s mode=%s",
         post_id,
@@ -220,6 +239,8 @@ async def _generate_and_store_one(
         post_id=post_id,
         text=text,
         mode_label=active_mode.label if active_mode else None,
+        source_note=spark.text if (spark is not None and not idea) else None,
+        source_url=spark.url if (spark is not None and not idea) else None,
     )
 
 
@@ -232,7 +253,7 @@ async def create_draft(
     topic: str | None = None,
     mode: PostMode | None = None,
     seen_sparks: set[str] | None = None,
-    sharpen: bool = True,
+    sharpen: bool = False,
 ) -> DraftResult:
     """Generate one draft and store it. Does not call the Threads publish API."""
     if is_paused(settings):
@@ -297,7 +318,7 @@ async def create_draft_pack(
     liked = await store.get_texts_by_status("published", limit=5)
     rejected = await store.get_texts_by_status("rejected", limit=5)
 
-    sparks: list[str | None] = [None] * count
+    sparks: list[SourceSpark | None] = [None] * count
     if not idea and settings.spark_fetch:
         rss_headlines: list[str] = []
         try:
@@ -317,7 +338,7 @@ async def create_draft_pack(
                     use_search=True,
                 )
                 for idx, angle in enumerate(angles[:count]):
-                    sparks[idx] = angle
+                    sparks[idx] = _normalize_spark(angle)
             except Exception:
                 logger.info("pack brainstorm failed, falling back to per-topic generation")
 
@@ -335,7 +356,7 @@ async def create_draft_pack(
                 idea=idea,
                 spark=sparks[index],
                 active_mode=modes[index],
-                sharpen=True,
+                sharpen=False,
             )
         except Exception as exc:
             logger.warning("pack draft %s failed (%s)", index + 1, type(exc).__name__)

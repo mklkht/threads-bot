@@ -130,8 +130,7 @@ def test_brainstorm_moves_a_foreign_line_home() -> None:
     assert "не сюжет" in prompt
     assert "українське життя" in prompt
     assert "старий хід" in prompt
-    assert "не дослівний переклад" in prompt
-    assert "непопулярна думка" in prompt
+    assert "хайпова теза" in prompt
 
 
 def test_brainstorm_google_search_prompt_focuses_on_ukraine_and_global_relevance() -> None:
@@ -144,9 +143,10 @@ def test_brainstorm_google_search_prompt_focuses_on_ukraine_and_global_relevance
     )
     assert "site:reddit.com/r/reddit_ukr" in prompt
     assert "site:reddit.com/r/unpopularopinion" in prompt
-    assert "актуальна для України" in prompt
+    assert "актуальний для України" in prompt
     assert "вузькоамериканські" in prompt
-    assert "природною українською" in prompt
+    assert "source_text" in prompt
+    assert "source_url" in prompt
 
 
 def test_titles_from_rss_filters_war_and_recipes_keeps_culture() -> None:
@@ -171,6 +171,6 @@ def test_post_uses_the_local_angle_and_hides_the_source() -> None:
     )
     assert "дешевий годинник" in prompt
     assert "іншу країну" in prompt
-    assert "життєва дилема" in prompt
+    assert "живе питання / дилема" in prompt
     post_with_idea = build_post_prompt("статус", [], idea="моя думка", spark="чуже")
     assert "чуже" not in post_with_idea

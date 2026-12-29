@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import anthropic
@@ -27,35 +28,112 @@ from app.prompts import (
 logger = logging.getLogger("llm")
 
 DECIDE_TOOL_NAME = "decide"
-# Quality-first: deep thinking budget + generous output headroom so drafts never truncate.
+# Deep thinking budget + generous output headroom for longer 2-paragraph posts and 5-item JSON packs.
 POST_MAX_TOKENS = 4096
 CLASSIFY_MAX_TOKENS = 400
-GEMINI_THINKING_POST = {"thinking_budget": 2048}
+GEMINI_THINKING_POST = {"thinking_budget": 1024}
 GEMINI_THINKING_OFF = {"thinking_budget": 0}
 _JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
+_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+_SAFE_URL_RE = re.compile(r"^https?://[^\s<>\"']+$", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class SourceSpark:
+    text: str
+    url: str | None = None
+
+
+def _clean_url(raw: object) -> str | None:
+    if not raw:
+        return None
+    val = str(raw).strip()
+    if _SAFE_URL_RE.match(val):
+        return val
+    return None
 
 
 def _parse_angles_list(raw: str, expected: int) -> list[str]:
+    return [item.text for item in _parse_source_sparks(raw, expected)]
+
+
+def _parse_source_sparks(
+    raw: str,
+    expected: int,
+    grounding_urls: list[tuple[str, str]] | None = None,
+) -> list[SourceSpark]:
     text = raw.strip()
     if not text:
         return []
+    items: list[SourceSpark] = []
     match = _JSON_ARRAY_RE.search(text)
     if match:
         try:
             parsed = json.loads(match.group(0))
             if isinstance(parsed, list):
-                items = [" ".join(str(x).split())[:260] for x in parsed if str(x).strip()]
-                if items:
-                    return items[:expected]
+                for entry in parsed:
+                    if isinstance(entry, dict):
+                        st = " ".join(str(entry.get("source_text") or entry.get("text") or "").split())[:260]
+                        su = _clean_url(entry.get("source_url") or entry.get("url"))
+                        if st:
+                            items.append(SourceSpark(text=st, url=su))
+                    elif str(entry).strip():
+                        items.append(SourceSpark(text=" ".join(str(entry).split())[:260]))
         except ValueError:
             pass
-    # Fallback: line-by-line parsing if the model ignored JSON formatting.
-    lines: list[str] = []
-    for line in text.splitlines():
-        cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip().strip('"«»')
-        if len(cleaned) >= 12:
-            lines.append(" ".join(cleaned.split())[:260])
-    return lines[:expected]
+    if not items:
+        obj_match = _JSON_OBJECT_RE.search(text)
+        if obj_match:
+            try:
+                parsed_obj = json.loads(obj_match.group(0))
+                if isinstance(parsed_obj, dict):
+                    st = " ".join(str(parsed_obj.get("source_text") or parsed_obj.get("text") or "").split())[:260]
+                    su = _clean_url(parsed_obj.get("source_url") or parsed_obj.get("url"))
+                    if st:
+                        items.append(SourceSpark(text=st, url=su))
+            except ValueError:
+                pass
+    if not items:
+        for line in text.splitlines():
+            cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip().strip('"«»')
+            if len(cleaned) >= 12:
+                items.append(SourceSpark(text=" ".join(cleaned.split())[:260]))
+
+    items = items[:expected]
+    # Attach verified grounding URLs when the model didn't include a clean URL itself.
+    if grounding_urls:
+        unused_urls = [uri for _, uri in grounding_urls if _clean_url(uri)]
+        enriched: list[SourceSpark] = []
+        url_idx = 0
+        for item in items:
+            if item.url:
+                enriched.append(item)
+            elif url_idx < len(unused_urls):
+                enriched.append(SourceSpark(text=item.text, url=unused_urls[url_idx]))
+                url_idx += 1
+            else:
+                enriched.append(item)
+        return enriched
+    return items
+
+
+def _extract_grounding_urls(resp: Any) -> list[tuple[str, str]]:
+    """Read verified (title, uri) pairs from Gemini Google Search grounding metadata."""
+    urls: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    candidates = getattr(resp, "candidates", None) or []
+    for cand in candidates:
+        meta = getattr(cand, "grounding_metadata", None)
+        chunks = getattr(meta, "grounding_chunks", None) or []
+        for chunk in chunks:
+            web = getattr(chunk, "web", None)
+            uri = getattr(web, "uri", None) if web is not None else None
+            title = getattr(web, "title", None) if web is not None else None
+            cleaned = _clean_url(uri)
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                urls.append((str(title or ""), cleaned))
+    return urls
 
 
 def _strip_outer_quotes(text: str) -> str:
@@ -77,6 +155,10 @@ class LLMProvider(ABC):
 
     @abstractmethod
     async def generate_post(self, system: str, user: str, *, use_search: bool = False) -> str: ...
+
+    async def generate_grounded(self, system: str, user: str) -> tuple[str, list[tuple[str, str]]]:
+        """Generate with Google Search and return (text, [(title, uri), ...])."""
+        return await self.generate_post(system, user, use_search=True), []
 
     @abstractmethod
     async def classify_reply(self, system: str, user: str) -> ReplyDecision: ...
@@ -140,6 +222,15 @@ class GeminiProvider(LLMProvider):
         self._model_classify = settings.llm_model_classify
 
     async def generate_post(self, system: str, user: str, *, use_search: bool = False) -> str:
+        text, _ = await self._generate_raw(system, user, use_search=use_search)
+        return text
+
+    async def generate_grounded(self, system: str, user: str) -> tuple[str, list[tuple[str, str]]]:
+        return await self._generate_raw(system, user, use_search=True)
+
+    async def _generate_raw(
+        self, system: str, user: str, *, use_search: bool = False
+    ) -> tuple[str, list[tuple[str, str]]]:
         config: dict[str, Any] = {
             "system_instruction": system,
             "max_output_tokens": POST_MAX_TOKENS,
@@ -153,7 +244,8 @@ class GeminiProvider(LLMProvider):
             contents=user,
             config=config,
         )
-        return _strip_outer_quotes(resp.text or "")
+        urls = _extract_grounding_urls(resp) if use_search else []
+        return _strip_outer_quotes(resp.text or ""), urls
 
     async def classify_reply(self, system: str, user: str) -> ReplyDecision:
         resp = await self._client.aio.models.generate_content(
@@ -226,28 +318,36 @@ class LLMClient:
         search_subreddits: list[str] | None = None,
         rss_headlines: list[str] | None = None,
         use_search: bool = False,
-    ) -> str:
-        """Pick one sharp Ukrainian debate thesis. The post itself is a later call."""
-        system = "Ти збираєш одну гостру, неочевидну дискусійну зачіпку для Threads. Сам пост не пиши."
+    ) -> SourceSpark:
+        """Find one real popular Reddit post/comment with optional source link."""
+        system = "Ти шукаєш один реальний популярний пост або топовий коментар на Reddit для переписування. Сам пост для Threads ще не пиши."
+        grounded_search = use_search and not raw
         user = build_brainstorm_prompt(
             topic,
             raw,
             recent,
             mode=mode,
-            search_subreddits=search_subreddits if (use_search and not raw) else None,
+            search_subreddits=search_subreddits if grounded_search else None,
             rss_headlines=rss_headlines,
         )
+        urls: list[tuple[str, str]] = []
         try:
-            line = await self._provider.generate_post(system, user, use_search=use_search and not raw)
+            if grounded_search:
+                line, urls = await self._provider.generate_grounded(system, user)
+            else:
+                line = await self._provider.generate_post(system, user, use_search=False)
         except Exception:
-            if not (use_search and not raw):
+            if not grounded_search:
                 raise
             logger.warning("brainstorm with google_search failed, falling back to rss/topic")
             fallback_user = build_brainstorm_prompt(
                 topic, raw, recent, mode=mode, rss_headlines=rss_headlines
             )
             line = await self._provider.generate_post(system, fallback_user, use_search=False)
-        return " ".join(line.split())[:260]
+        parsed = _parse_source_sparks(line, 1, grounding_urls=urls)
+        if parsed:
+            return parsed[0]
+        return SourceSpark(text=" ".join(line.split())[:260], url=urls[0][1] if urls else None)
 
     async def brainstorm_pack(
         self,
@@ -258,9 +358,9 @@ class LLMClient:
         recent: list[str],
         search_subreddits: list[str] | None = None,
         use_search: bool = False,
-    ) -> list[str]:
-        """Generate N distinct, non-banal debate angles in a single grounded call for /pack."""
-        system = "Ти редактор Threads. Поверни лише JSON-масив коротких гострих тез українською."
+    ) -> list[SourceSpark]:
+        """Find N distinct real popular Reddit posts/comments with links in one grounded call."""
+        system = "Ти шукаєш реальні популярні пости й коментарі на Reddit. Поверни лише JSON-масив об'єктів {source_text, source_url}."
         user = build_pack_brainstorm_prompt(
             modes,
             topics,
@@ -268,15 +368,19 @@ class LLMClient:
             recent,
             search_subreddits=search_subreddits if use_search else None,
         )
+        urls: list[tuple[str, str]] = []
         try:
-            raw = await self._provider.generate_post(system, user, use_search=use_search)
+            if use_search:
+                raw, urls = await self._provider.generate_grounded(system, user)
+            else:
+                raw = await self._provider.generate_post(system, user, use_search=False)
         except Exception:
             if not use_search:
                 raise
             logger.warning("pack brainstorm with google_search failed, falling back to rss/topics")
             fallback_user = build_pack_brainstorm_prompt(modes, topics, rss_headlines, recent)
             raw = await self._provider.generate_post(system, fallback_user, use_search=False)
-        return _parse_angles_list(raw, len(modes))
+        return _parse_source_sparks(raw, len(modes), grounding_urls=urls)
 
     async def generate_post(
         self,

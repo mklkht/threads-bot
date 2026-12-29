@@ -226,14 +226,32 @@ def format_reply_message(text: str, target_text: str, label: str | None = None) 
     return f"{head}\nна: {quoted}\n\n{text}"
 
 
-def format_draft_message(text: str, idea: str | None, label: str | None = None) -> str:
+def format_draft_message(
+    text: str,
+    idea: str | None,
+    label: str | None = None,
+    *,
+    source_note: str | None = None,
+    source_url: str | None = None,
+) -> str:
     head = label or "Чернетка"
     if idea:
         short = " ".join(idea.split())
         if len(short) > 180:
             short = short[:177] + "..."
         head = f"{head}\nідея: {short}"
-    return f"{head}\n\n{text}"
+    body = f"{head}\n\n{text}"
+    if (source_note or source_url) and not idea:
+        parts: list[str] = []
+        if source_note:
+            note = " ".join(source_note.split())
+            if len(note) > 180:
+                note = note[:177] + "..."
+            parts.append(note)
+        if source_url:
+            parts.append(source_url.strip())
+        body = f"{body}\n\n(джерело: {' | '.join(parts)})"
+    return body
 
 
 HELP = (
@@ -390,8 +408,15 @@ class TelegramAdmin:
                 "sendMessage",
                 {
                     "chat_id": chat,
-                    "text": format_draft_message(result.text, idea, label),
+                    "text": format_draft_message(
+                        result.text,
+                        idea,
+                        label,
+                        source_note=result.source_note,
+                        source_url=result.source_url,
+                    ),
                     "reply_markup": draft_keyboard(result.post_id),
+                    "disable_web_page_preview": True,
                 },
             )
             message_id = str(sent["message_id"])
@@ -430,8 +455,15 @@ class TelegramAdmin:
             "sendMessage",
             {
                 "chat_id": chat,
-                "text": format_draft_message(result.text, idea, effective_label),
+                "text": format_draft_message(
+                    result.text,
+                    idea,
+                    effective_label,
+                    source_note=result.source_note,
+                    source_url=result.source_url,
+                ),
                 "reply_markup": draft_keyboard(result.post_id),
+                "disable_web_page_preview": True,
             },
         )
         message_id = str(sent["message_id"])
