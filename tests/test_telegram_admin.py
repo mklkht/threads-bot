@@ -10,7 +10,14 @@ import pytest
 
 from app.config import Settings
 from app.jobs.autopost import create_draft, publish_draft
-from app.prompts import build_brainstorm_prompt, build_post_prompt, build_system_prompt
+from app.prompts import (
+    PostMode,
+    build_brainstorm_prompt,
+    build_post_prompt,
+    build_sharpen_prompt,
+    build_system_prompt,
+    get_mode,
+)
 from app.store import Store
 from app.telegram_admin import (
     PROFILE_DISCOVERY_DENIED,
@@ -31,9 +38,11 @@ from app.threads_api import ThreadsApiError, TokenInvalidError
 
 
 class StubLLM:
-    def __init__(self, text: str = "Чернетка про конкретний PR.") -> None:
+    def __init__(self, text: str = "Чернетка про конкретний PR.", sharpened: str | None = None) -> None:
         self.text = text
+        self.sharpened = sharpened
         self.calls: list[dict[str, Any]] = []
+        self.sharpen_calls: list[dict[str, Any]] = []
 
     async def generate_post(
         self,
@@ -42,11 +51,34 @@ class StubLLM:
         feedback: str | None = None,
         idea: str | None = None,
         spark: str | None = None,
+        *,
+        mode: PostMode | None = None,
+        liked_posts: list[str] | None = None,
+        rejected_posts: list[str] | None = None,
     ) -> str:
         self.calls.append(
-            {"topic": topic, "idea": idea, "feedback": feedback, "recent": list(recent_posts), "spark": spark}
+            {
+                "topic": topic,
+                "idea": idea,
+                "feedback": feedback,
+                "recent": list(recent_posts),
+                "spark": spark,
+                "mode": mode,
+                "liked_posts": list(liked_posts or []),
+                "rejected_posts": list(rejected_posts or []),
+            }
         )
         return self.text
+
+    async def sharpen_post(
+        self,
+        draft: str,
+        *,
+        mode: PostMode | None = None,
+        idea: str | None = None,
+    ) -> str:
+        self.sharpen_calls.append({"draft": draft, "mode": mode, "idea": idea})
+        return self.sharpened if self.sharpened is not None else draft
 
     async def generate_public_reply(
         self,
@@ -170,54 +202,53 @@ def test_prompt_keeps_the_author_idea() -> None:
     prompt = build_post_prompt("C# та .NET", ["старий пост"], idea="рахунок Azure на 3 долари")
     assert "рахунок Azure на 3 долари" in prompt
     assert "старий пост" in prompt
-    assert "Не підміняй іншою темою" in prompt
-    assert "впізнати себе" in prompt
+    assert "не підміняй іншою темою" in prompt
+    assert "прокоментувати" in prompt
 
 
-def test_post_voice_is_a_recognition_not_a_sketch() -> None:
+def test_post_voice_is_sharp_and_discussion_worthy() -> None:
     system = build_system_prompt("персона")
-    assert "так, це я" in system
     assert "есе" in system
     assert "моралі" in system
-    assert "хештеги" in system
+    assert "хештегів" in system
     assert "з одного боку" in system
     assert "новини" in system
-    plain = build_post_prompt("звичка як характер", [])
+    plain = build_post_prompt("звичка як характер", [], mode=get_mode("uncomfortable_truth"))
     assert "міряє на себе" in plain
     assert "не новини" in plain
     assert "не есе" in plain
+    assert "так, це я" in plain
     lowered = plain.lower()
     assert "rss" not in lowered
     assert "стрічк" not in lowered
     assert "паливо" not in lowered
 
 
-def test_rough_register_is_allowed_but_not_required() -> None:
+def test_rough_register_is_controlled_by_mode() -> None:
     system = build_system_prompt("персона")
-    post = build_post_prompt("статус", [])
+    rough_mode = get_mode("sharp_sarcasm")
+    clean_mode = get_mode("unpopular_take")
+    rough_post = build_post_prompt("статус", [], mode=rough_mode)
+    clean_post = build_post_prompt("статус", [], mode=clean_mode)
     idea = build_post_prompt("статус", [], idea="спокійна думка")
-    brainstorm = build_brainstorm_prompt("статус", None, [])
+    rough_brainstorm = build_brainstorm_prompt("статус", None, [], mode=rough_mode)
 
-    for prompt in (system, post, brainstorm):
-        lowered = prompt.lower()
-        assert "сарказм" in lowered or "саркастич" in lowered
-        assert "не в кожному пості" in lowered
-        assert "на ім'я" in lowered
+    assert "на ім'я" in system
+    assert "йобані колхозники" in rough_post
+    assert "срані рагулі" in rough_post
+    assert "заїбали, блять" in rough_post
+    assert "не обов'язковий" in rough_post
+    assert "на ім'я" in rough_post
+    assert "сарказм" in rough_brainstorm.lower()
 
-    assert "йобані колхозники" in system
-    assert "срані рагулі" in system
-    assert "заїбали, блять" in system
-    assert "не обов'язковий" in system
-    assert "один із трьох-чотирьох" in post
-    assert "есе" in system
-    assert "моралі" in system
-    assert "хештеги" in system
-    assert "новини" in system
-    assert "ШІ" in system
-    assert "не есе" in post
-    assert "не новини" in post
+    assert "без мату" in clean_post.lower()
+    assert "йобані" not in clean_post
     assert "мат не додавай" in idea
     assert "йобані" not in idea
+
+    sharpen = build_sharpen_prompt("чернетка", mode=clean_mode)
+    assert "Без мату" in sharpen
+    assert "непопулярна думка" in sharpen
 
 
 @pytest.mark.asyncio
@@ -585,3 +616,77 @@ async def test_pause_blocks_a_draft(settings: Settings, tmp_store: Store) -> Non
     result = await create_draft(tmp_store, StubLLM(), settings)  # type: ignore[arg-type]
     assert result.post_id is None
     assert result.error is not None and "паузі" in result.error
+
+
+@pytest.mark.asyncio
+async def test_pack_uses_three_distinct_modes(settings: Settings, tmp_store: Store) -> None:
+    api = FakeApi()
+    llm = StubLLM()
+    admin = _admin(settings, tmp_store, llm, StubThreads(), api)
+    await admin.handle_update(_message("/pack"))
+
+    modes = [call["mode"] for call in llm.calls]
+    assert len(modes) == 3
+    assert all(m is not None for m in modes)
+    assert len({m.key for m in modes}) == 3
+
+
+@pytest.mark.asyncio
+async def test_create_draft_passes_published_and_rejected_calibration(
+    settings: Settings, tmp_store: Store
+) -> None:
+    await tmp_store.create_post("опублікований гострий пост", "гроші", "persona", "published")
+    await tmp_store.create_post("відхилена прісна чернетка", "гроші", "persona", "rejected")
+    await tmp_store.create_post("чужа відповідь не має мішатись", None, "public_reply", "published")
+
+    llm = StubLLM()
+    result = await create_draft(tmp_store, llm, settings)  # type: ignore[arg-type]
+
+    assert result.post_id is not None
+    assert llm.calls[0]["liked_posts"] == ["опублікований гострий пост"]
+    assert llm.calls[0]["rejected_posts"] == ["відхилена прісна чернетка"]
+
+
+@pytest.mark.asyncio
+async def test_sharpen_post_adopts_valid_and_falls_back_on_filter_violation(
+    settings: Settings, tmp_store: Store
+) -> None:
+    llm_ok = StubLLM(text="прісна версія", sharpened="гостра коротка версія без води")
+    res_ok = await create_draft(tmp_store, llm_ok, settings)  # type: ignore[arg-type]
+    assert res_ok.text == "гостра коротка версія без води"
+    assert len(llm_ok.sharpen_calls) == 1
+
+    llm_bad = StubLLM(text="нормальна базова версія", sharpened="безумовно #хештег")
+    res_bad = await create_draft(tmp_store, llm_bad, settings)  # type: ignore[arg-type]
+    assert res_bad.text == "нормальна базова версія"
+
+
+@pytest.mark.asyncio
+async def test_spark_fetch_without_reddit_oauth_uses_google_search_pairing_ua_and_global(
+    settings: Settings, tmp_store: Store
+) -> None:
+    brainstorm_calls: list[dict[str, Any]] = []
+
+    class SearchStubLLM(StubLLM):
+        async def brainstorm_angle(self, **kwargs: Any) -> str:
+            brainstorm_calls.append(kwargs)
+            return "чому в нас соромляться просити окремий рахунок у ресторані"
+
+    tuned = settings.model_copy(
+        update={
+            "spark_fetch": True,
+            "reddit_subreddits": "reddit_ukr;Ukraine_UA;unpopularopinion;AskReddit",
+        }
+    )
+    llm = SearchStubLLM()
+    res = await create_draft(tmp_store, llm, tuned)  # type: ignore[arg-type]
+
+    assert res.post_id is not None
+    assert len(brainstorm_calls) == 1
+    assert brainstorm_calls[0]["use_search"] is True
+    assert brainstorm_calls[0]["raw"] is None
+    subs = brainstorm_calls[0]["search_subreddits"]
+    assert len(subs) == 2
+    assert any(s in {"reddit_ukr", "Ukraine_UA"} for s in subs)
+    assert any(s in {"unpopularopinion", "AskReddit"} for s in subs)
+    assert llm.calls[0]["spark"] == "чому в нас соромляться просити окремий рахунок у ресторані"

@@ -27,8 +27,12 @@ class Settings(BaseSettings):
     # Persona and topics
     account_persona: str
     niche_topics: str
-    # Off in tests. config.env turns it on so a draft can borrow a foreign observation.
+    # Off in tests. config.env turns it on so a draft can borrow a discussion spark from Reddit.
     spark_fetch: bool = False
+    reddit_client_id: str | None = None
+    reddit_client_secret: str | None = None
+    reddit_user_agent: str = "python:threads-bot:v2.0 (by /u/threads_bot_reader)"
+    reddit_subreddits: str = ""
 
     # Autopost
     post_cron: str = "30 9,19 * * *"
@@ -65,3 +69,15 @@ class Settings(BaseSettings):
     def niche_topics_list(self) -> list[str]:
         """Split NICHE_TOPICS by ';', strip whitespace and drop empty items."""
         return [t.strip() for t in self.niche_topics.split(";") if t.strip()]
+
+    def reddit_subreddits_list(self) -> list[str]:
+        """Split REDDIT_SUBREDDITS by ';' or ',', strip whitespace and leading r/."""
+        raw = self.reddit_subreddits.replace(",", ";")
+        result: list[str] = []
+        for item in raw.split(";"):
+            cleaned = item.strip()
+            if cleaned.lower().startswith("r/"):
+                cleaned = cleaned[2:].strip()
+            if cleaned:
+                result.append(cleaned)
+        return result

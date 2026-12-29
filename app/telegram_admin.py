@@ -21,6 +21,7 @@ import httpx
 from app.config import Settings
 from app.jobs.autopost import create_draft, create_reply_draft, publish_draft
 from app.llm import LLMClient
+from app.prompts import PostMode, pick_distinct_modes
 from app.store import Store
 from app.threads_api import ThreadsApiError, ThreadsClient
 
@@ -371,13 +372,21 @@ class TelegramAdmin:
         await self._close_drafts("superseded", "замінено новою пачкою")
         topics = list(self._settings.niche_topics_list())
         random.shuffle(topics)
+        modes = pick_distinct_modes(PACK_SIZE)
+        seen_sparks: set[str] = set()
         for index in range(PACK_SIZE):
             topic = None if idea or not topics else topics[index % len(topics)]
+            mode = None if idea else modes[index]
+            label = f"Варіант {index + 1} з {PACK_SIZE}"
+            if mode is not None:
+                label = f"{label} · {mode.label}"
             await self._propose(
                 idea=idea,
                 topic=topic,
+                mode=mode,
+                seen_sparks=seen_sparks,
                 replace_all=False,
-                label=f"Варіант {index + 1} з {PACK_SIZE}",
+                label=label,
             )
 
     async def _propose(
@@ -385,21 +394,34 @@ class TelegramAdmin:
         *,
         idea: str | None,
         topic: str | None = None,
+        mode: PostMode | None = None,
+        seen_sparks: set[str] | None = None,
         replace_all: bool = True,
         label: str | None = None,
     ) -> None:
         chat = str(self._settings.alert_telegram_chat_id)
         if replace_all:
             await self._close_drafts("superseded", "замінено новою чернеткою")
-        result = await create_draft(self._store, self._llm, self._settings, idea=idea, topic=topic)
+        result = await create_draft(
+            self._store,
+            self._llm,
+            self._settings,
+            idea=idea,
+            topic=topic,
+            mode=mode,
+            seen_sparks=seen_sparks,
+        )
         if result.error or result.post_id is None or result.text is None:
             await self._send(chat, result.error or "не вдалося зібрати чернетку")
             return
+        effective_label = label
+        if effective_label is None and result.mode_label and not idea:
+            effective_label = f"Чернетка · {result.mode_label}"
         sent = await self._api(
             "sendMessage",
             {
                 "chat_id": chat,
-                "text": format_draft_message(result.text, idea, label),
+                "text": format_draft_message(result.text, idea, effective_label),
                 "reply_markup": draft_keyboard(result.post_id),
             },
         )

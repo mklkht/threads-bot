@@ -1,4 +1,4 @@
-"""LLM access: post generation and reply classification behind a small provider interface."""
+"""LLM access: post generation, editorial sharpening, and reply classification."""
 
 from __future__ import annotations
 
@@ -11,21 +11,32 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
 from app.prompts import (
-    build_classify_prompt,
+    PostMode,
     build_brainstorm_prompt,
+    build_classify_prompt,
     build_post_prompt,
     build_public_reply_prompt,
     build_reply_system_prompt,
+    build_sharpen_prompt,
     build_system_prompt,
 )
 
 logger = logging.getLogger("llm")
 
 DECIDE_TOOL_NAME = "decide"
-POST_MAX_TOKENS = 400
+# Headroom for hidden thinking tokens + short post output so Gemini never cuts mid-sentence.
+POST_MAX_TOKENS = 2048
 CLASSIFY_MAX_TOKENS = 400
-# gemini-2.5 counts hidden thinking against max_output_tokens and cuts the post mid-sentence.
+GEMINI_THINKING_POST = {"thinking_budget": 1024}
 GEMINI_THINKING_OFF = {"thinking_budget": 0}
+
+
+def _strip_outer_quotes(text: str) -> str:
+    cleaned = text.strip()
+    for left, right in (('"', '"'), ("«", "»"), ("„", "“")):
+        if len(cleaned) >= 2 and cleaned.startswith(left) and cleaned.endswith(right):
+            return cleaned[1:-1].strip()
+    return cleaned
 
 
 class ReplyDecision(BaseModel):
@@ -38,7 +49,7 @@ class LLMProvider(ABC):
     """Interface every LLM backend implements."""
 
     @abstractmethod
-    async def generate_post(self, system: str, user: str) -> str: ...
+    async def generate_post(self, system: str, user: str, *, use_search: bool = False) -> str: ...
 
     @abstractmethod
     async def classify_reply(self, system: str, user: str) -> ReplyDecision: ...
@@ -50,7 +61,7 @@ class AnthropicProvider(LLMProvider):
         self._model_post = settings.llm_model_post
         self._model_classify = settings.llm_model_classify
 
-    async def generate_post(self, system: str, user: str) -> str:
+    async def generate_post(self, system: str, user: str, *, use_search: bool = False) -> str:
         resp = await self._client.messages.create(
             model=self._model_post,
             max_tokens=POST_MAX_TOKENS,
@@ -58,7 +69,7 @@ class AnthropicProvider(LLMProvider):
             messages=[{"role": "user", "content": user}],
         )
         texts = [block.text for block in resp.content if getattr(block, "type", None) == "text"]
-        return "".join(texts).strip()
+        return _strip_outer_quotes("".join(texts))
 
     async def classify_reply(self, system: str, user: str) -> ReplyDecision:
         tool: dict[str, Any] = {
@@ -101,18 +112,21 @@ class GeminiProvider(LLMProvider):
         self._model_post = settings.llm_model_post
         self._model_classify = settings.llm_model_classify
 
-    async def generate_post(self, system: str, user: str) -> str:
+    async def generate_post(self, system: str, user: str, *, use_search: bool = False) -> str:
+        config: dict[str, Any] = {
+            "system_instruction": system,
+            "max_output_tokens": POST_MAX_TOKENS,
+            "temperature": 1.0,
+            "thinking_config": GEMINI_THINKING_POST,
+        }
+        if use_search:
+            config["tools"] = [{"google_search": {}}]
         resp = await self._client.aio.models.generate_content(
             model=self._model_post,
             contents=user,
-            config={
-                "system_instruction": system,
-                "max_output_tokens": POST_MAX_TOKENS,
-                "temperature": 1.15,
-                "thinking_config": GEMINI_THINKING_OFF,
-            },
+            config=config,
         )
-        return (resp.text or "").strip()
+        return _strip_outer_quotes(resp.text or "")
 
     async def classify_reply(self, system: str, user: str) -> ReplyDecision:
         resp = await self._client.aio.models.generate_content(
@@ -139,7 +153,7 @@ class OpenAIProvider(LLMProvider):
     def __init__(self, settings: Settings) -> None:
         raise NotImplementedError("OpenAI provider is not implemented yet; додати при потребі")
 
-    async def generate_post(self, system: str, user: str) -> str:
+    async def generate_post(self, system: str, user: str, *, use_search: bool = False) -> str:
         raise NotImplementedError
 
     async def classify_reply(self, system: str, user: str) -> ReplyDecision:
@@ -175,14 +189,34 @@ class LLMClient:
         user = build_public_reply_prompt(target_text, hint, feedback, avoid)
         return await self._provider.generate_post(system, user)
 
-    async def brainstorm_angle(self, *, topic: str, raw: str | None, recent: list[str]) -> str:
-        """Pick one local nerve. The post itself is a later call."""
-        user = build_brainstorm_prompt(topic, raw, recent)
-        line = await self._provider.generate_post(
-            "Ти збираєш одну зачіпку для поста. Сам пост не пиши.",
-            user,
+    async def brainstorm_angle(
+        self,
+        *,
+        topic: str,
+        raw: str | None,
+        recent: list[str],
+        mode: PostMode | None = None,
+        search_subreddits: list[str] | None = None,
+        use_search: bool = False,
+    ) -> str:
+        """Pick one sharp Ukrainian debate thesis. The post itself is a later call."""
+        system = "Ти збираєш одну гостру дискусійну зачіпку для Threads. Сам пост не пиши."
+        user = build_brainstorm_prompt(
+            topic,
+            raw,
+            recent,
+            mode=mode,
+            search_subreddits=search_subreddits if (use_search and not raw) else None,
         )
-        return " ".join(line.split())[:240]
+        try:
+            line = await self._provider.generate_post(system, user, use_search=use_search and not raw)
+        except Exception:
+            if not (use_search and not raw):
+                raise
+            logger.warning("brainstorm with google_search failed, falling back to topic-only")
+            fallback_user = build_brainstorm_prompt(topic, raw, recent, mode=mode)
+            line = await self._provider.generate_post(system, fallback_user, use_search=False)
+        return " ".join(line.split())[:260]
 
     async def generate_post(
         self,
@@ -191,8 +225,32 @@ class LLMClient:
         feedback: str | None = None,
         idea: str | None = None,
         spark: str | None = None,
+        *,
+        mode: PostMode | None = None,
+        liked_posts: list[str] | None = None,
+        rejected_posts: list[str] | None = None,
     ) -> str:
-        user = build_post_prompt(topic, recent_posts, feedback, idea=idea, spark=spark)
+        user = build_post_prompt(
+            topic,
+            recent_posts,
+            feedback,
+            idea=idea,
+            spark=spark,
+            mode=mode,
+            liked_posts=liked_posts,
+            rejected_posts=rejected_posts,
+        )
+        return await self._provider.generate_post(self._system, user)
+
+    async def sharpen_post(
+        self,
+        draft: str,
+        *,
+        mode: PostMode | None = None,
+        idea: str | None = None,
+    ) -> str:
+        """Editorial second pass: tighten phrasing, remove AI polish, heighten debate hook."""
+        user = build_sharpen_prompt(draft, mode=mode, idea=idea)
         return await self._provider.generate_post(self._system, user)
 
     async def classify_reply(

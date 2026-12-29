@@ -7,7 +7,13 @@ import sys
 from types import ModuleType
 
 from app.config import Settings
-from app.llm import GEMINI_THINKING_OFF, GeminiProvider
+from app.llm import (
+    GEMINI_THINKING_OFF,
+    GEMINI_THINKING_POST,
+    POST_MAX_TOKENS,
+    GeminiProvider,
+    _strip_outer_quotes,
+)
 from bot import RedactSecretsFilter
 
 
@@ -47,7 +53,15 @@ def test_log_redacts_access_token() -> None:
     assert "access_token=[redacted]" in message
 
 
-async def test_gemini_disables_thinking(monkeypatch: object, settings: Settings) -> None:
+def test_strip_outer_quotes() -> None:
+    assert _strip_outer_quotes("«гострий пост»") == "гострий пост"
+    assert _strip_outer_quotes('"гострий пост"') == "гострий пост"
+    assert _strip_outer_quotes('пост про «гроші» тут') == 'пост про «гроші» тут'
+
+
+async def test_gemini_enables_thinking_for_posts_and_disables_for_classify(
+    monkeypatch: object, settings: Settings
+) -> None:
     calls: list[dict[str, object]] = []
 
     class Models:
@@ -55,7 +69,11 @@ async def test_gemini_disables_thinking(monkeypatch: object, settings: Settings)
             calls.append(kwargs)
 
             class Response:
-                text = "готовий пост"
+                text = (
+                    '{"action": "ignore", "reason": "ok", "reply_text": null}'
+                    if kwargs["config"].get("response_mime_type") == "application/json"  # type: ignore[union-attr]
+                    else "«готовий пост»"
+                )
 
             return Response()
 
@@ -73,8 +91,50 @@ async def test_gemini_disables_thinking(monkeypatch: object, settings: Settings)
 
     provider = GeminiProvider(settings)
     text = await provider.generate_post("system", "user")
-
     assert text == "готовий пост"
-    config = calls[0]["config"]
-    assert isinstance(config, dict)
-    assert config["thinking_config"] == GEMINI_THINKING_OFF
+
+    post_config = calls[0]["config"]
+    assert isinstance(post_config, dict)
+    assert post_config["thinking_config"] == GEMINI_THINKING_POST
+    assert post_config["max_output_tokens"] == POST_MAX_TOKENS
+    assert post_config["max_output_tokens"] >= 2048
+
+    decision = await provider.classify_reply("system", "user")
+    assert decision.action == "ignore"
+    classify_config = calls[1]["config"]
+    assert isinstance(classify_config, dict)
+    assert classify_config["thinking_config"] == GEMINI_THINKING_OFF
+
+
+async def test_gemini_google_search_tool_enabled_only_when_requested(
+    monkeypatch: object, settings: Settings
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    class Models:
+        async def generate_content(self, **kwargs: object) -> object:
+            calls.append(kwargs)
+
+            class Response:
+                text = "теза про чайові"
+
+            return Response()
+
+    class FakeClient:
+        def __init__(self, **kwargs: object) -> None:
+            self.aio = self
+            self.models = Models()
+
+    fake_genai = ModuleType("google.genai")
+    fake_genai.Client = FakeClient  # type: ignore[attr-defined]
+    fake_google = ModuleType("google")
+    fake_google.genai = fake_genai  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "google", fake_google)
+    monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+    provider = GeminiProvider(settings)
+    await provider.generate_post("sys", "usr", use_search=True)
+    await provider.generate_post("sys", "usr", use_search=False)
+
+    assert calls[0]["config"]["tools"] == [{"google_search": {}}]  # type: ignore[index]
+    assert "tools" not in calls[1]["config"]  # type: ignore[operator]

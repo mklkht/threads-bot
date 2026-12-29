@@ -184,6 +184,23 @@ class Store:
             rows = await cur.fetchall()
         return [r["text"] for r in rows]
 
+    async def get_texts_by_status(
+        self,
+        status: str,
+        limit: int = 5,
+        source: str | None = "persona",
+    ) -> list[str]:
+        """Return recent post texts with a given status for voice calibration."""
+        if source is not None:
+            sql = "SELECT text FROM posts WHERE status = ? AND source = ? ORDER BY id DESC LIMIT ?"
+            params: tuple[Any, ...] = (status, source, limit)
+        else:
+            sql = "SELECT text FROM posts WHERE status = ? ORDER BY id DESC LIMIT ?"
+            params = (status, limit)
+        async with self._conn.execute(sql, params) as cur:
+            rows = await cur.fetchall()
+        return [r["text"] for r in rows]
+
     async def _ensure_post_columns(self) -> None:
         """Add draft columns on databases created before Telegram approval existed."""
         async with self._conn.execute("PRAGMA table_info(posts)") as cur:
