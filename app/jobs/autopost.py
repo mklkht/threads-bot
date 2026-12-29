@@ -232,7 +232,7 @@ async def create_draft(
     topic: str | None = None,
     mode: PostMode | None = None,
     seen_sparks: set[str] | None = None,
-    sharpen: bool = False,
+    sharpen: bool = True,
 ) -> DraftResult:
     """Generate one draft and store it. Does not call the Threads publish API."""
     if is_paused(settings):
@@ -335,7 +335,7 @@ async def create_draft_pack(
                 idea=idea,
                 spark=sparks[index],
                 active_mode=modes[index],
-                sharpen=False,
+                sharpen=True,
             )
         except Exception as exc:
             logger.warning("pack draft %s failed (%s)", index + 1, type(exc).__name__)

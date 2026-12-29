@@ -27,10 +27,10 @@ from app.prompts import (
 logger = logging.getLogger("llm")
 
 DECIDE_TOOL_NAME = "decide"
-# Bounded thinking keeps gemini-3.8-flash fast (~2-4s) while still reasoning past clichés.
-POST_MAX_TOKENS = 1536
+# Quality-first: deep thinking budget + generous output headroom so drafts never truncate.
+POST_MAX_TOKENS = 4096
 CLASSIFY_MAX_TOKENS = 400
-GEMINI_THINKING_POST = {"thinking_budget": 512}
+GEMINI_THINKING_POST = {"thinking_budget": 2048}
 GEMINI_THINKING_OFF = {"thinking_budget": 0}
 _JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
 
