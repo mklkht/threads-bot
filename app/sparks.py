@@ -7,6 +7,7 @@ not configured yet.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import re
@@ -20,6 +21,12 @@ import httpx
 logger = logging.getLogger("sparks")
 
 DEFAULT_USER_AGENT = "python:threads-bot:v2.0 (by /u/threads_bot_reader)"
+
+# Fast, open Ukrainian cultural/lifestyle/community RSS feeds (no auth, no 403/429).
+UKRAINIAN_RSS_FEEDS: tuple[tuple[str, str], ...] = (
+    ("УП.Життя", "https://life.pravda.com.ua/rss/"),
+    ("DOU", "https://dou.ua/forums/feed/"),
+)
 
 # Curated discussion & debate-heavy subreddits (life, habits, dilemmas, unpopular takes).
 DEFAULT_SUBREDDITS: tuple[str, ...] = (
@@ -39,7 +46,9 @@ DEFAULT_SUBREDDITS: tuple[str, ...] = (
 PLACES: tuple[tuple[str, str], ...] = tuple((sub, f"r/{sub}") for sub in DEFAULT_SUBREDDITS)
 
 _SKIP = re.compile(
-    r"https?://|\[removed\]|\[deleted\]|\b(breaking|killed|shooting|war|election|trump|biden|putin|crypto|bitcoin|airdrop|megathread)\b",
+    r"https?://|\[removed\]|\[deleted\]|"
+    r"\b(breaking|killed|shooting|war|election|trump|biden|putin|crypto|bitcoin|airdrop|megathread)\b|"
+    r"(окупац|військов|обстріл|ракет|шахед|фронт|зсу|рф|путін|кремл|вразливост|рецепт|салат|затримала|загибл|загинув|поранен)",
     re.IGNORECASE,
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -160,6 +169,59 @@ def sparks_from_listing(payload: object, subreddit: str = "") -> list[RedditSpar
 def titles_from_listing(payload: object) -> list[str]:
     """Pull ordinary post titles out of a Reddit listing."""
     return [spark.title for spark in sparks_from_listing(payload)]
+
+
+def titles_from_rss(xml_text: str, source: str = "") -> list[str]:
+    """Extract non-news cultural/human discussion titles from an RSS 2.0 feed."""
+    if not xml_text or not xml_text.strip().startswith("<"):
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    results: list[str] = []
+    for item in root.findall(".//item/title"):
+        if not item.text:
+            continue
+        title = " ".join(unescape(item.text).split())
+        if len(title) < 20 or len(title) > MAX_TITLE_CHARS:
+            continue
+        if _SKIP.search(title):
+            continue
+        results.append(f"{source}: {title}" if source else title)
+    return results
+
+
+async def fetch_rss_sparks(
+    client: httpx.AsyncClient | None = None,
+    *,
+    feeds: tuple[tuple[str, str], ...] = UKRAINIAN_RSS_FEEDS,
+    limit: int = 8,
+) -> list[str]:
+    """Fetch fresh Ukrainian cultural & community headlines in parallel (<1s, no auth)."""
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=httpx.Timeout(4.5, connect=3.0))
+
+    async def _one(source: str, url: str) -> list[str]:
+        try:
+            resp = await http.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            if resp.status_code >= 400:
+                return []
+            return titles_from_rss(resp.text, source=source)
+        except httpx.HTTPError:
+            return []
+
+    try:
+        batches = await asyncio.gather(*(_one(src, url) for src, url in feeds))
+    finally:
+        if owns_client:
+            await http.aclose()
+
+    combined: list[str] = []
+    for batch in batches:
+        combined.extend(batch[:6])
+    random.shuffle(combined)
+    return combined[:limit]
 
 
 def sparks_from_atom(xml_text: str, subreddit: str = "") -> list[RedditSpark]:

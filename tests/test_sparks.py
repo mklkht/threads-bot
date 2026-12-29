@@ -14,6 +14,7 @@ from app.sparks import (
     sparks_from_atom,
     sparks_from_listing,
     titles_from_listing,
+    titles_from_rss,
 )
 
 
@@ -146,6 +147,19 @@ def test_brainstorm_google_search_prompt_focuses_on_ukraine_and_global_relevance
     assert "актуальна для України" in prompt
     assert "вузькоамериканські" in prompt
     assert "природною українською" in prompt
+
+
+def test_titles_from_rss_filters_war_and_recipes_keeps_culture() -> None:
+    xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item><title>Крабовий салат на японський манер: рецепт із манго</title></item>
+      <item><title>З окупації повернули ще 25 дітей і підлітків</title></item>
+      <item><title>Ностальгія, стримінг і страх ризику: чому Голлівуду знову потрібен Гаррі Поттер</title></item>
+    </channel></rss>"""
+    titles = titles_from_rss(xml, source="УП.Життя")
+    assert titles == [
+        "УП.Життя: Ностальгія, стримінг і страх ризику: чому Голлівуду знову потрібен Гаррі Поттер"
+    ]
 
 
 def test_post_uses_the_local_angle_and_hides_the_source() -> None:

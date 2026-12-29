@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from abc import ABC, abstractmethod
 from typing import Any, Literal
 
@@ -14,6 +16,7 @@ from app.prompts import (
     PostMode,
     build_brainstorm_prompt,
     build_classify_prompt,
+    build_pack_brainstorm_prompt,
     build_post_prompt,
     build_public_reply_prompt,
     build_reply_system_prompt,
@@ -24,10 +27,35 @@ from app.prompts import (
 logger = logging.getLogger("llm")
 
 DECIDE_TOOL_NAME = "decide"
-# Headroom for hidden thinking tokens + short post output so Gemini never cuts mid-sentence.
-POST_MAX_TOKENS = 2048
+# Bounded thinking keeps gemini-3.8-flash fast (~2-4s) while still reasoning past clichés.
+POST_MAX_TOKENS = 1536
 CLASSIFY_MAX_TOKENS = 400
+GEMINI_THINKING_POST = {"thinking_budget": 512}
 GEMINI_THINKING_OFF = {"thinking_budget": 0}
+_JSON_ARRAY_RE = re.compile(r"\[.*\]", re.DOTALL)
+
+
+def _parse_angles_list(raw: str, expected: int) -> list[str]:
+    text = raw.strip()
+    if not text:
+        return []
+    match = _JSON_ARRAY_RE.search(text)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list):
+                items = [" ".join(str(x).split())[:260] for x in parsed if str(x).strip()]
+                if items:
+                    return items[:expected]
+        except ValueError:
+            pass
+    # Fallback: line-by-line parsing if the model ignored JSON formatting.
+    lines: list[str] = []
+    for line in text.splitlines():
+        cleaned = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line).strip().strip('"«»')
+        if len(cleaned) >= 12:
+            lines.append(" ".join(cleaned.split())[:260])
+    return lines[:expected]
 
 
 def _strip_outer_quotes(text: str) -> str:
@@ -116,6 +144,7 @@ class GeminiProvider(LLMProvider):
             "system_instruction": system,
             "max_output_tokens": POST_MAX_TOKENS,
             "temperature": 1.0,
+            "thinking_config": GEMINI_THINKING_POST,
         }
         if use_search:
             config["tools"] = [{"google_search": {}}]
@@ -195,26 +224,59 @@ class LLMClient:
         recent: list[str],
         mode: PostMode | None = None,
         search_subreddits: list[str] | None = None,
+        rss_headlines: list[str] | None = None,
         use_search: bool = False,
     ) -> str:
         """Pick one sharp Ukrainian debate thesis. The post itself is a later call."""
-        system = "Ти збираєш одну гостру дискусійну зачіпку для Threads. Сам пост не пиши."
+        system = "Ти збираєш одну гостру, неочевидну дискусійну зачіпку для Threads. Сам пост не пиши."
         user = build_brainstorm_prompt(
             topic,
             raw,
             recent,
             mode=mode,
             search_subreddits=search_subreddits if (use_search and not raw) else None,
+            rss_headlines=rss_headlines,
         )
         try:
             line = await self._provider.generate_post(system, user, use_search=use_search and not raw)
         except Exception:
             if not (use_search and not raw):
                 raise
-            logger.warning("brainstorm with google_search failed, falling back to topic-only")
-            fallback_user = build_brainstorm_prompt(topic, raw, recent, mode=mode)
+            logger.warning("brainstorm with google_search failed, falling back to rss/topic")
+            fallback_user = build_brainstorm_prompt(
+                topic, raw, recent, mode=mode, rss_headlines=rss_headlines
+            )
             line = await self._provider.generate_post(system, fallback_user, use_search=False)
         return " ".join(line.split())[:260]
+
+    async def brainstorm_pack(
+        self,
+        *,
+        modes: list[PostMode],
+        topics: list[str],
+        rss_headlines: list[str],
+        recent: list[str],
+        search_subreddits: list[str] | None = None,
+        use_search: bool = False,
+    ) -> list[str]:
+        """Generate N distinct, non-banal debate angles in a single grounded call for /pack."""
+        system = "Ти редактор Threads. Поверни лише JSON-масив коротких гострих тез українською."
+        user = build_pack_brainstorm_prompt(
+            modes,
+            topics,
+            rss_headlines,
+            recent,
+            search_subreddits=search_subreddits if use_search else None,
+        )
+        try:
+            raw = await self._provider.generate_post(system, user, use_search=use_search)
+        except Exception:
+            if not use_search:
+                raise
+            logger.warning("pack brainstorm with google_search failed, falling back to rss/topics")
+            fallback_user = build_pack_brainstorm_prompt(modes, topics, rss_headlines, recent)
+            raw = await self._provider.generate_post(system, fallback_user, use_search=False)
+        return _parse_angles_list(raw, len(modes))
 
     async def generate_post(
         self,

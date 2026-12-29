@@ -9,8 +9,10 @@ from types import ModuleType
 from app.config import Settings
 from app.llm import (
     GEMINI_THINKING_OFF,
+    GEMINI_THINKING_POST,
     POST_MAX_TOKENS,
     GeminiProvider,
+    _parse_angles_list,
     _strip_outer_quotes,
 )
 from bot import RedactSecretsFilter
@@ -58,6 +60,13 @@ def test_strip_outer_quotes() -> None:
     assert _strip_outer_quotes('пост про «гроші» тут') == 'пост про «гроші» тут'
 
 
+def test_parse_angles_list() -> None:
+    raw = '```json\n["теза один про місто", "теза два про пам\'ять"]\n```'
+    assert _parse_angles_list(raw, 5) == ["теза один про місто", "теза два про пам'ять"]
+    numbered = "1. перша гостра думка\n2. друга гостра думка"
+    assert _parse_angles_list(numbered, 5) == ["перша гостра думка", "друга гостра думка"]
+
+
 async def test_gemini_enables_thinking_for_posts_and_disables_for_classify(
     monkeypatch: object, settings: Settings
 ) -> None:
@@ -94,9 +103,9 @@ async def test_gemini_enables_thinking_for_posts_and_disables_for_classify(
 
     post_config = calls[0]["config"]
     assert isinstance(post_config, dict)
-    assert "thinking_config" not in post_config
+    assert post_config["thinking_config"] == GEMINI_THINKING_POST
     assert post_config["max_output_tokens"] == POST_MAX_TOKENS
-    assert post_config["max_output_tokens"] >= 2048
+    assert post_config["max_output_tokens"] >= 1536
 
     decision = await provider.classify_reply("system", "user")
     assert decision.action == "ignore"

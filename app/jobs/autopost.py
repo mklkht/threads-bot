@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 from dataclasses import dataclass
@@ -11,8 +12,8 @@ from app import filters
 from app.config import Settings
 from app.jobs import is_paused
 from app.llm import LLMClient
-from app.prompts import PostMode, get_mode
-from app.sparks import DEFAULT_SUBREDDITS, fetch_spark
+from app.prompts import PostMode, get_mode, pick_distinct_modes
+from app.sparks import DEFAULT_SUBREDDITS, fetch_rss_sparks, fetch_spark
 from app.store import Store
 from app.threads_api import ThreadsClient
 
@@ -85,10 +86,11 @@ async def _local_spark(
     mode: PostMode | None = None,
     seen_sparks: set[str] | None = None,
 ) -> str | None:
-    """Brainstorm a local debate angle via Reddit OAuth or Gemini Google Search Grounding."""
+    """Brainstorm a local debate angle via Reddit OAuth or Ukrainian RSS + Gemini Google Search."""
     if idea:
         return None
     raw = None
+    rss_headlines: list[str] = []
     search_subs: list[str] | None = None
     use_search = False
     if settings.spark_fetch:
@@ -106,6 +108,10 @@ async def _local_spark(
             if raw and seen_sparks is not None:
                 seen_sparks.add(_extract_spark_title(raw))
         if raw is None:
+            try:
+                rss_headlines = await fetch_rss_sparks(limit=6)
+            except Exception:
+                logger.info("rss sparks fetch failed")
             search_subs = _pick_search_subreddits(settings, seen_sparks, count=2)
             use_search = True
 
@@ -119,6 +125,7 @@ async def _local_spark(
             recent=recent,
             mode=mode,
             search_subreddits=search_subs,
+            rss_headlines=rss_headlines or None,
             use_search=use_search,
         )
     except Exception:
@@ -144,41 +151,20 @@ def pick_topic(topics: list[str], used_recent_first: list[str]) -> str | None:
     return topics[0]
 
 
-async def create_draft(
+async def _generate_and_store_one(
     store: Store,
     llm: LLMClient,
     settings: Settings,
     *,
-    idea: str | None = None,
-    topic: str | None = None,
-    mode: PostMode | None = None,
-    seen_sparks: set[str] | None = None,
+    chosen: str | None,
+    recent: list[str],
+    liked: list[str],
+    rejected: list[str],
+    idea: str | None,
+    spark: str | None,
+    active_mode: PostMode | None,
+    sharpen: bool = False,
 ) -> DraftResult:
-    """Generate one draft and store it. Does not call the Threads publish API."""
-    if is_paused(settings):
-        logger.info("draft skipped: PAUSE file present")
-        return DraftResult(error="бот на паузі, файл data/PAUSE")
-
-    chosen = topic
-    if not idea and not chosen:
-        chosen = pick_topic(settings.niche_topics_list(), await store.get_used_topics(50))
-        if chosen is None:
-            return DraftResult(error="список тем порожній")
-
-    active_mode = None if idea else (mode or get_mode(None))
-    recent = await store.get_avoid_texts(10)
-    liked = await store.get_texts_by_status("published", limit=5)
-    rejected = await store.get_texts_by_status("rejected", limit=5)
-
-    spark = await _local_spark(
-        llm,
-        settings,
-        chosen or "",
-        recent,
-        idea,
-        mode=active_mode,
-        seen_sparks=seen_sparks,
-    )
     text = await llm.generate_post(
         chosen or "",
         recent,
@@ -207,19 +193,20 @@ async def create_draft(
         logger.info("draft failed filters (%s)", reason)
         return DraftResult(error=f"чернетка не пройшла перевірку: {filters.explain_rejection(reason or '')}")
 
-    sharpen = getattr(llm, "sharpen_post", None)
-    if sharpen is not None:
-        try:
-            sharpened = await sharpen(text, mode=active_mode, idea=idea)
-        except Exception:
-            logger.info("draft sharpen failed, keeping first version")
-            sharpened = ""
-        if sharpened:
-            sharp_ok, sharp_reason = filters.check_post_text(sharpened, settings.post_max_chars)
-            if sharp_ok:
-                text = sharpened
-            else:
-                logger.info("draft sharpen rejected (%s), keeping first version", sharp_reason)
+    if sharpen:
+        sharpen_fn = getattr(llm, "sharpen_post", None)
+        if sharpen_fn is not None:
+            try:
+                sharpened = await sharpen_fn(text, mode=active_mode, idea=idea)
+            except Exception:
+                logger.info("draft sharpen failed, keeping first version")
+                sharpened = ""
+            if sharpened:
+                sharp_ok, sharp_reason = filters.check_post_text(sharpened, settings.post_max_chars)
+                if sharp_ok:
+                    text = sharpened
+                else:
+                    logger.info("draft sharpen rejected (%s), keeping first version", sharp_reason)
 
     post_id = await store.create_post(text, chosen, POST_SOURCE, "draft")
     if idea:
@@ -234,6 +221,127 @@ async def create_draft(
         text=text,
         mode_label=active_mode.label if active_mode else None,
     )
+
+
+async def create_draft(
+    store: Store,
+    llm: LLMClient,
+    settings: Settings,
+    *,
+    idea: str | None = None,
+    topic: str | None = None,
+    mode: PostMode | None = None,
+    seen_sparks: set[str] | None = None,
+    sharpen: bool = False,
+) -> DraftResult:
+    """Generate one draft and store it. Does not call the Threads publish API."""
+    if is_paused(settings):
+        logger.info("draft skipped: PAUSE file present")
+        return DraftResult(error="бот на паузі, файл data/PAUSE")
+
+    chosen = topic
+    if not idea and not chosen:
+        chosen = pick_topic(settings.niche_topics_list(), await store.get_used_topics(50))
+        if chosen is None:
+            return DraftResult(error="список тем порожній")
+
+    active_mode = None if idea else (mode or get_mode(None))
+    recent = await store.get_avoid_texts(10)
+    liked = await store.get_texts_by_status("published", limit=5)
+    rejected = await store.get_texts_by_status("rejected", limit=5)
+
+    spark = await _local_spark(
+        llm,
+        settings,
+        chosen or "",
+        recent,
+        idea,
+        mode=active_mode,
+        seen_sparks=seen_sparks,
+    )
+    return await _generate_and_store_one(
+        store,
+        llm,
+        settings,
+        chosen=chosen,
+        recent=recent,
+        liked=liked,
+        rejected=rejected,
+        idea=idea,
+        spark=spark,
+        active_mode=active_mode,
+        sharpen=sharpen,
+    )
+
+
+async def create_draft_pack(
+    store: Store,
+    llm: LLMClient,
+    settings: Settings,
+    *,
+    count: int = 5,
+    idea: str | None = None,
+) -> list[DraftResult]:
+    """Generate `count` distinct drafts in parallel so all of them arrive in Telegram together."""
+    if is_paused(settings):
+        logger.info("draft pack skipped: PAUSE file present")
+        return [DraftResult(error="бот на паузі, файл data/PAUSE")]
+
+    topics = list(settings.niche_topics_list())
+    if not idea and not topics:
+        return [DraftResult(error="список тем порожній")]
+    random.shuffle(topics)
+
+    modes = [None] * count if idea else pick_distinct_modes(count)
+    recent = await store.get_avoid_texts(10)
+    liked = await store.get_texts_by_status("published", limit=5)
+    rejected = await store.get_texts_by_status("rejected", limit=5)
+
+    sparks: list[str | None] = [None] * count
+    if not idea and settings.spark_fetch:
+        rss_headlines: list[str] = []
+        try:
+            rss_headlines = await fetch_rss_sparks(limit=8)
+        except Exception:
+            logger.info("pack rss fetch failed")
+        brainstorm_pack = getattr(llm, "brainstorm_pack", None)
+        if brainstorm_pack is not None:
+            search_subs = _pick_search_subreddits(settings, None, count=4)
+            try:
+                angles = await brainstorm_pack(
+                    modes=[m for m in modes if m is not None],
+                    topics=topics,
+                    rss_headlines=rss_headlines,
+                    recent=recent,
+                    search_subreddits=search_subs,
+                    use_search=True,
+                )
+                for idx, angle in enumerate(angles[:count]):
+                    sparks[idx] = angle
+            except Exception:
+                logger.info("pack brainstorm failed, falling back to per-topic generation")
+
+    async def _one(index: int) -> DraftResult:
+        chosen = None if idea else topics[index % len(topics)]
+        try:
+            return await _generate_and_store_one(
+                store,
+                llm,
+                settings,
+                chosen=chosen,
+                recent=recent,
+                liked=liked,
+                rejected=rejected,
+                idea=idea,
+                spark=sparks[index],
+                active_mode=modes[index],
+                sharpen=False,
+            )
+        except Exception as exc:
+            logger.warning("pack draft %s failed (%s)", index + 1, type(exc).__name__)
+            return DraftResult(error="не вдалося зібрати один із варіантів")
+
+    return list(await asyncio.gather(*(_one(i) for i in range(count))))
 
 
 async def create_reply_draft(

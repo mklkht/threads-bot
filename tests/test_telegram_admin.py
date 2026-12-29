@@ -208,7 +208,8 @@ def test_prompt_keeps_the_author_idea() -> None:
 
 def test_post_voice_is_sharp_and_discussion_worthy() -> None:
     system = build_system_prompt("персона")
-    assert "есе" in system
+    assert "формальний" in system
+    assert "довге тире" in system
     assert "моралі" in system
     assert "хештегів" in system
     assert "з одного боку" in system
@@ -374,19 +375,20 @@ async def test_reply_command_publishes_under_the_target_post(settings: Settings,
 
 
 @pytest.mark.asyncio
-async def test_pack_keeps_three_drafts_and_regen_replaces_one(settings: Settings, tmp_store: Store) -> None:
+async def test_pack_keeps_five_drafts_and_regen_replaces_one(settings: Settings, tmp_store: Store) -> None:
     api = FakeApi()
     admin = _admin(settings, tmp_store, StubLLM(), StubThreads(), api)
     await admin.handle_update(_message("/pack черга"))
     drafts = await tmp_store.posts_by_status("draft")
-    assert len(drafts) == 3
+    assert len(drafts) == 5
     assert all(item["idea"] == "черга" for item in drafts)
     labels = [payload["text"] for method, payload in api.calls if method == "sendMessage"]
-    assert any(text.startswith("Варіант 1 з 3") for text in labels)
+    assert any(text.startswith("Варіант 1 з 5") for text in labels)
+    assert any(text.startswith("Варіант 5 з 5") for text in labels)
     first = drafts[0]
     await admin.handle_update(_callback(f"r:{first['id']}", message_id=int(first["tg_message_id"])))
     still = await tmp_store.posts_by_status("draft")
-    assert len(still) == 3
+    assert len(still) == 5
     assert first["id"] not in {item["id"] for item in still}
     closed = await tmp_store.get_post(first["id"])
     assert closed is not None and closed["status"] == "superseded"
@@ -619,16 +621,16 @@ async def test_pause_blocks_a_draft(settings: Settings, tmp_store: Store) -> Non
 
 
 @pytest.mark.asyncio
-async def test_pack_uses_three_distinct_modes(settings: Settings, tmp_store: Store) -> None:
+async def test_pack_uses_five_distinct_modes(settings: Settings, tmp_store: Store) -> None:
     api = FakeApi()
     llm = StubLLM()
     admin = _admin(settings, tmp_store, llm, StubThreads(), api)
     await admin.handle_update(_message("/pack"))
 
     modes = [call["mode"] for call in llm.calls]
-    assert len(modes) == 3
+    assert len(modes) == 5
     assert all(m is not None for m in modes)
-    assert len({m.key for m in modes}) == 3
+    assert len({m.key for m in modes}) == 5
 
 
 @pytest.mark.asyncio
@@ -652,12 +654,12 @@ async def test_sharpen_post_adopts_valid_and_falls_back_on_filter_violation(
     settings: Settings, tmp_store: Store
 ) -> None:
     llm_ok = StubLLM(text="прісна версія", sharpened="гостра коротка версія без води")
-    res_ok = await create_draft(tmp_store, llm_ok, settings)  # type: ignore[arg-type]
+    res_ok = await create_draft(tmp_store, llm_ok, settings, sharpen=True)  # type: ignore[arg-type]
     assert res_ok.text == "гостра коротка версія без води"
     assert len(llm_ok.sharpen_calls) == 1
 
     llm_bad = StubLLM(text="нормальна базова версія", sharpened="безумовно #хештег")
-    res_bad = await create_draft(tmp_store, llm_bad, settings)  # type: ignore[arg-type]
+    res_bad = await create_draft(tmp_store, llm_bad, settings, sharpen=True)  # type: ignore[arg-type]
     assert res_bad.text == "нормальна базова версія"
 
 

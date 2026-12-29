@@ -19,9 +19,9 @@ from urllib.parse import unquote, urljoin
 import httpx
 
 from app.config import Settings
-from app.jobs.autopost import create_draft, create_reply_draft, publish_draft
+from app.jobs.autopost import create_draft, create_draft_pack, create_reply_draft, publish_draft
 from app.llm import LLMClient
-from app.prompts import PostMode, pick_distinct_modes
+from app.prompts import PostMode
 from app.store import Store
 from app.threads_api import ThreadsApiError, ThreadsClient
 
@@ -29,7 +29,8 @@ logger = logging.getLogger("telegram")
 
 OFFSET_KEY = "telegram_update_offset"
 MAX_IDEA = 800
-PACK_SIZE = 3
+PACK_SIZE = 5
+REPLY_PACK_SIZE = 3
 Api = Callable[[str, dict[str, Any]], Awaitable[Any]]
 
 
@@ -240,8 +241,8 @@ HELP = (
     "Команди:\n"
     "/post — одна чернетка\n"
     "/post ідея — чернетка з твоєї ідеї\n"
-    "/pack — три варіанти, щоб вибрати\n"
-    "/pack ідея — три варіанти однієї ідеї\n"
+    "/pack — п'ять варіантів одночасно, щоб вибрати\n"
+    "/pack ідея — п'ять варіантів однієї ідеї\n"
     "/reply посилання — три варіанти відповіді під цим постом\n"
     "Відповідь на чернетку — новий варіант з цією правкою\n"
     "Двічі на день бот сам надсилає чернетку. У Threads нічого не йде без кнопки Опублікувати.\n"
@@ -369,25 +370,34 @@ class TelegramAdmin:
         await self._propose(idea=None, replace_all=False)
 
     async def _offer_pack(self, idea: str | None) -> None:
+        chat = str(self._settings.alert_telegram_chat_id)
         await self._close_drafts("superseded", "замінено новою пачкою")
-        topics = list(self._settings.niche_topics_list())
-        random.shuffle(topics)
-        modes = pick_distinct_modes(PACK_SIZE)
-        seen_sparks: set[str] = set()
-        for index in range(PACK_SIZE):
-            topic = None if idea or not topics else topics[index % len(topics)]
-            mode = None if idea else modes[index]
-            label = f"Варіант {index + 1} з {PACK_SIZE}"
-            if mode is not None:
-                label = f"{label} · {mode.label}"
-            await self._propose(
-                idea=idea,
-                topic=topic,
-                mode=mode,
-                seen_sparks=seen_sparks,
-                replace_all=False,
-                label=label,
+        results = await create_draft_pack(
+            self._store,
+            self._llm,
+            self._settings,
+            count=PACK_SIZE,
+            idea=idea,
+        )
+        total = len(results)
+        for index, result in enumerate(results):
+            if result.error or result.post_id is None or result.text is None:
+                await self._send(chat, result.error or "не вдалося зібрати чернетку")
+                continue
+            label = f"Варіант {index + 1} з {total}"
+            if result.mode_label and not idea:
+                label = f"{label} · {result.mode_label}"
+            sent = await self._api(
+                "sendMessage",
+                {
+                    "chat_id": chat,
+                    "text": format_draft_message(result.text, idea, label),
+                    "reply_markup": draft_keyboard(result.post_id),
+                },
             )
+            message_id = str(sent["message_id"])
+            await self._store.update_post(result.post_id, tg_chat_id=chat, tg_message_id=message_id)
+            logger.info("pack draft offered post_id=%s (%s/%s)", result.post_id, index + 1, total)
 
     async def _propose(
         self,
@@ -460,14 +470,14 @@ class TelegramAdmin:
             return
         await self._close_drafts("superseded", "замінено новою пачкою")
         avoid: list[str] = []
-        for index in range(PACK_SIZE):
+        for index in range(REPLY_PACK_SIZE):
             text = await self._offer_reply(
                 reply_to_id=str(found["id"]),
                 target_text=str(found.get("text") or ""),
                 permalink=str(found.get("permalink") or ""),
                 hint=command.hint,
                 avoid=list(avoid),
-                label=f"Варіант {index + 1} з {PACK_SIZE}",
+                label=f"Варіант {index + 1} з {REPLY_PACK_SIZE}",
             )
             if text:
                 avoid.append(text)
@@ -631,7 +641,7 @@ class TelegramAdmin:
                 "setMyCommands",
                 {"commands": [
                     {"command": "post", "description": "Запропонувати пост"},
-                    {"command": "pack", "description": "Три варіанти поста"},
+                    {"command": "pack", "description": "П'ять варіантів поста одночасно"},
                     {"command": "reply", "description": "Три відповіді під постом"},
                 ]},
             )
